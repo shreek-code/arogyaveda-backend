@@ -1,0 +1,29 @@
+{
+  "name": "arogyaveda-backend",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js",
+    "seed:admin": "node src/utils/seedAdmin.js",
+    "seed:demo": "node src/utils/seedDemo.js",
+    "format": "prettier --write \"**/*.{js,jsx,json}\"",
+    "seed:super-admin": "node src/utils/seedSuperAdmin.js"
+  },
+  "dependencies": {
+    "agora-token": "2.0.5",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "jsonwebtoken": "^9.0.2",
+    "mongoose": "^8.9.5",
+    "morgan": "^1.10.0",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.9",
+    "prettier": "^3.4.2"
+  }
+}
