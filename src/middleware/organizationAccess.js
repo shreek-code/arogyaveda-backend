@@ -1,4 +1,5 @@
 const Organization = require("../models/Organization");
+const opdModules = Object.freeze(["appointments", "opd"]);
 
 const staffPermissions = Object.freeze({
   "doctors.view": "doctors",
@@ -28,9 +29,10 @@ function requireOrganization(module, ...permissions) {
   };
 }
 
-async function loadOrganization(user) {
+async function loadOrganization(user, { lean = false } = {}) {
   if (!user.organizationId || !["clinic_admin", "staff", "doctor"].includes(user.role)) return null;
-  return Organization.findById(user.organizationId).select("name status enabledModules");
+  const query = Organization.findById(user.organizationId).select("name status enabledModules");
+  return lean ? query.lean() : query;
 }
 
-module.exports = { staffPermissions, canUseModule, requireOrganization, loadOrganization };
+module.exports = { staffPermissions, opdModules, canUseModule, requireOrganization, loadOrganization };

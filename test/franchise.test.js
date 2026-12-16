@@ -167,4 +167,72 @@ test("franchise reviews, transactional onboarding and tenant isolation", {
   assert.deepEqual((await request("/organization/getSubscription?organizationId=" + orgId, { actor: secondOwner })).body.data, []);
   assert.equal((await request("/organization/getOverview?organizationId=" + orgId, { actor: secondOwner })).body.data.organization._id,
     other.body.data.organization._id);
+
+  await t.test("platform analytics aggregate real records, validate dates, and require Super Admin", async () => {
+    const { resolveRange } = require("../src/controllers/platformAnalyticsController");
+    const now = Date.parse("2024-03-15T06:30:00.000Z");
+    const todayRange = resolveRange({ range: "today" }, now);
+    assert.equal(todayRange.comparisonStart, Date.parse("2024-03-13T18:30:00.000Z"));
+    assert.equal(todayRange.comparisonEnd, Date.parse("2024-03-14T06:30:00.000Z"));
+    const monthRange = resolveRange({ range: "thisMonth" }, now);
+    assert.equal(monthRange.comparisonStart, Date.parse("2024-01-31T18:30:00.000Z"));
+    assert.equal(monthRange.comparisonEnd, Date.parse("2024-02-15T06:30:00.000Z"));
+    const analytics = "/platform/getPlatformAnalytics";
+    assert.equal((await request(analytics)).status, 401);
+    assert.equal((await request(analytics, { actor: legacy })).status, 403);
+    assert.equal((await request(analytics, { token })).status, 403);
+    const get = (query = "") => request(analytics + query, { actor: platform });
+    assert.equal((await get("?range=invalid")).status, 400);
+    assert.equal((await get("?range=custom&start=2020-02-30&end=2020-03-03")).status, 400);
+    assert.equal((await get("?range=custom&start=2020-03-04&end=2020-03-03")).status, 400);
+    const range = "?range=custom&start=2020-03-02&end=2020-03-04";
+    const empty = await get(range);
+    assert.equal(empty.status, 200, JSON.stringify(empty.body));
+    assert.equal(empty.body.data.periods.organizations.selected, 0);
+    assert.ok(empty.body.data.trend.every((row) => row.organizations === 0 && row.subscriptions === 0));
+    assert.deepEqual(empty.body.data.activity, []);
+    const begins = new Date("2020-03-01T18:30:00.000Z");
+    const before = new Date(begins.getTime() - 1);
+    const [organization] = await Organization.create([{
+      name: "Analytics Clinic", slug: "analytics-fixture", organizationType: "clinic",
+      ownerName: "Fixture", ownerEmail: "analytics@example.test", status: "inactive", createdAt: begins,
+    }]);
+    const [annual, foreign, unused] = await SubscriptionPlan.create([
+      { name: "Annual fixture", code: "ANNUAL", billingCycle: "yearly", basePrice: 1200, currency: "INR" },
+      { name: "Foreign fixture", code: "FOREIGN", basePrice: 500, currency: "USD" },
+      { name: "Unused fixture", code: "UNUSED", basePrice: 400 },
+    ]);
+    await ClientSubscription.create([
+      { organizationId: organization._id, planId: annual._id, customPrice: 0, status: "active", createdAt: begins },
+      { organizationId: organization._id, planId: annual._id, status: "expired", createdAt: begins },
+      { organizationId: organization._id, planId: foreign._id, status: "cancelled", createdAt: begins },
+      { organizationId: organization._id, planId: annual._id, customPrice: 400, status: "trial", createdAt: before },
+    ]);
+    await User.create({ name: "Fixture patient", email: "analytics-patient@example.test",
+      password: "fixture-password", role: "patient", createdAt: begins });
+    const snapshot = await get(range);
+    assert.equal(snapshot.status, 200, JSON.stringify(snapshot.body));
+    const result = snapshot.body.data;
+    assert.deepEqual(result.trend.map((row) => row.date), ["2020-03-02", "2020-03-03", "2020-03-04"]);
+    assert.equal(result.trend[0].patients, 1);
+    assert.equal(result.trend[0].subscriptions, 3);
+    assert.equal(result.trend[0].organizations, 1);
+    assert.equal(result.trend[0].assignedValue, 1200);
+    assert.equal(result.periods.subscriptions.previous, 1);
+    assert.equal(result.financial.selected, 1200);
+    assert.equal(result.financial.unavailable, 1);
+    assert.equal(result.summary.inactiveOrganizations, 1);
+    assert.equal(result.summary.expiredSubscriptions, 1);
+    assert.equal(result.distributions.plans.find(({ _id }) => _id === String(unused._id)).count, 0);
+    assert.equal(result.distributions.plans.find(({ _id }) => _id === String(annual._id)).value, 1600);
+    assert.ok(result.activity.some((item) => item.name === "Fixture patient"));
+    assert.doesNotMatch(JSON.stringify(result.activity), /email|password|fixture-password/);
+    const legacyOverview = await request("/platform/getPlatformOverview", { actor: platform });
+    for (const [key, value] of Object.entries(legacyOverview.body.data)) assert.equal(result.summary[key], value);
+    const all = await get("?range=allTime");
+    assert.equal(all.body.data.range.grain, "month");
+    assert.equal(all.body.data.trend[0].date, "2020-03");
+    assert.equal(all.body.data.periods.users.previous, null);
+    assert.ok(all.body.data.activity.some((item) => item.kind === "franchise"));
+  });
 });

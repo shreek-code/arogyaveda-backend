@@ -4,6 +4,7 @@ const route = express.Router();
 const authMiddleware = require("../middleware/authMiddleware");
 
 const platformController = require("../controllers/platformController");
+const platformAnalyticsController = require("../controllers/platformAnalyticsController");
 
 // Require an authenticated account
 route.use(
@@ -19,6 +20,12 @@ route.use(
 route.get(
   "/getPlatformOverview",
   platformController.getPlatformOverview,
+);
+
+// Read platform analytics
+route.get(
+  "/getPlatformAnalytics",
+  platformAnalyticsController.getPlatformAnalytics,
 );
 
 // Create an organization and its owner account

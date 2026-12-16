@@ -22,7 +22,7 @@ function staffInput(body) {
 }
 
 const staffFields = "name email phone status permissions";
-const doctorFields = "name email phone avatar status specialty qualification experienceYears consultationFee city languages bio";
+const doctorFields = "name email phone avatar status specialty qualification experienceYears consultationFee city languages bio opdAvailable";
 
 async function getOverview(req, res, next) {
   try {

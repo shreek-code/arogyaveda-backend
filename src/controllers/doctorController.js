@@ -1,54 +1,140 @@
 const bcrypt = require("bcryptjs");
+const mongoose = require("mongoose");
 const User = require("../models/User");
+const Organization = require("../models/Organization");
+const { languageNames } = require("../utils/language");
+const { opdModules } = require("../middleware/organizationAccess");
 
-function makeSearchRegex(value) {
-  const escapedValue = String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(escapedValue, "i");
+const publicFields = {
+  name: 1, email: 1, phone: 1, avatar: 1, specialty: 1, qualification: 1,
+  experienceYears: 1, consultationFee: 1, bio: 1, clinicName: 1, city: 1,
+  languages: 1, language: 1, opdAvailable: 1,
+};
+
+function makeSearchRegex(value, exact = false) {
+  const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(exact ? "^\\s*" + escaped + "\\s*$" : escaped, "i");
 }
 
-// Public doctor listing with simple filters.
+function spokenLanguageAliases(value) {
+  const key = value.toLowerCase();
+  const entry = Object.entries(languageNames).find(([code, name]) =>
+    code === key || name.toLowerCase() === key);
+  return entry ? [entry[1], entry[0]] : [value];
+}
+
+function directoryPipeline(match, opdOnly = false) {
+  return [
+    { $match: { role: "doctor", status: "active", ...match } },
+    { $lookup: {
+      from: Organization.collection.name,
+      localField: "organizationId",
+      foreignField: "_id",
+      pipeline: [{ $match: { status: "active" } }, { $project: { enabledModules: 1 } }],
+      as: "activeOrganization",
+    } },
+    { $match: { $or: [{ organizationId: null }, { "activeOrganization.0": { $exists: true } }] } },
+    { $set: { opdAvailable: { $and: [
+      { $ne: [{ $ifNull: ["$opdAvailable", true] }, false] },
+      { $or: [
+        { $eq: [{ $ifNull: ["$organizationId", null] }, null] },
+        { $setIsSubset: [opdModules, { $ifNull: [{ $arrayElemAt: ["$activeOrganization.enabledModules", 0] }, []] }] },
+      ] },
+    ] } } },
+    ...(opdOnly ? [{ $match: { opdAvailable: true } }] : []),
+    { $project: { ...publicFields, createdAt: 1 } },
+  ];
+}
+
+function directoryOptions(field, unwind = false) {
+  return [
+    ...(unwind ? [{ $unwind: "$" + field }] : []),
+    { $match: { [field]: { $type: "string" } } },
+    { $project: { value: { $trim: { input: "$" + field } } } },
+    { $match: { value: { $ne: "" } } },
+    { $group: { _id: { $toLower: "$value" }, value: { $min: "$value" } } },
+  ];
+}
+
+function optionLabels(rows, canonicalize = (value) => value) {
+  const labels = new Map();
+  for (const row of rows) {
+    const label = canonicalize(row.value);
+    labels.set(label.toLowerCase(), label);
+  }
+  return [...labels.values()].sort((a, b) => a.localeCompare(b));
+}
+
 module.exports.list = async (req, res, next) => {
   try {
-    const { q, specialty, language, city } = req.query;
-    const filter = { role: "doctor", status: "active" };
+    const { q = "", specialty = "", language = "", city = "", page = "1", limit = "100",
+      includeFilters = "false", exactFilters = "false", service = "" } = req.query;
 
-    if (q) {
-      const searchRegex = makeSearchRegex(q);
-      filter.$or = [
-        { name: searchRegex },
-        { specialty: searchRegex },
-        { qualification: searchRegex },
-      ];
+    if ([q, specialty, language, city].some((value) => typeof value !== "string" || value.length > 120) ||
+        !["", "opd"].includes(service) ||
+        ![includeFilters, exactFilters].every((value) => value === "true" || value === "false") ||
+        typeof page !== "string" || !/^\d{1,4}$/.test(page) || Number(page) < 1 ||
+        typeof limit !== "string" || !/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 100) {
+      return res.status(400).json({ success: false, message: "Invalid doctor directory filters." });
     }
 
-    if (specialty) filter.specialty = makeSearchRegex(specialty);
-    if (language) filter.languages = { $in: [makeSearchRegex(language)] };
-    if (city) filter.city = makeSearchRegex(city);
+    const filter = {};
+    const exact = exactFilters === "true";
+    if (q.trim()) {
+      const search = makeSearchRegex(q.trim());
+      filter.$or = ["name", "specialty", "qualification", "clinicName", "languages"]
+        .map((field) => ({ [field]: search }));
+      if (spokenLanguageAliases(q.trim()).length > 1) {
+        filter.$or.push({ languages: { $in: spokenLanguageAliases(q.trim()).map((value) => makeSearchRegex(value, true)) } });
+      }
+    }
+    if (specialty.trim()) filter.specialty = makeSearchRegex(specialty.trim(), exact);
+    if (language.trim()) {
+      filter.languages = { $in: spokenLanguageAliases(language.trim())
+        .map((value, index) => makeSearchRegex(value, exact || index > 0)) };
+    }
+    if (city.trim()) filter.city = makeSearchRegex(city.trim(), exact);
 
-    const doctors = await User.find(filter)
-      .select("name email phone avatar specialty qualification experienceYears consultationFee bio clinicName city languages language")
-      .sort({ createdAt: -1 })
-      .limit(100);
-
-    return res.json({ success: true, count: doctors.length, data: doctors });
+    const pageNumber = Number(page);
+    const pageSize = Number(limit);
+    const facets = {
+      results: [{ $match: filter }, { $sort: { createdAt: -1, _id: -1 } },
+        { $skip: (pageNumber - 1) * pageSize }, { $limit: pageSize }, { $project: publicFields }],
+      total: [{ $match: filter }, { $count: "value" }],
+    };
+    if (includeFilters === "true") {
+      facets.specialties = directoryOptions("specialty");
+      facets.languages = directoryOptions("languages", true);
+      facets.cities = directoryOptions("city");
+    }
+    const [result] = await User.aggregate([...directoryPipeline({}, service === "opd"), { $facet: facets }])
+      .option({ maxTimeMS: 5000 });
+    const data = result.results;
+    const total = result.total[0]?.value || 0;
+    const pagination = { page: pageNumber, limit: pageSize, total, pages: Math.ceil(total / pageSize) };
+    const filters = includeFilters === "true" ? {
+      specialties: optionLabels(result.specialties),
+      languages: optionLabels(result.languages, (value) => spokenLanguageAliases(value)[0]),
+      cities: optionLabels(result.cities),
+    } : undefined;
+    return res.json({ success: true, count: data.length, data, pagination, ...(filters && { filters }) });
   } catch (error) {
     return next(error);
   }
 };
 
-// Get one doctor profile.
 module.exports.get = async (req, res, next) => {
   try {
-    const doctor = await User.findOne({
-      _id: req.params.id,
-      role: "doctor",
-      status: "active",
-    }).select("name email phone avatar specialty qualification experienceYears consultationFee bio clinicName city languages language");
-
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+      return res.status(404).json({ success: false, message: "Doctor not found." });
+    }
+    const [doctor] = await User.aggregate([
+      ...directoryPipeline({ _id: new mongoose.Types.ObjectId(req.params.id) }),
+      { $project: publicFields },
+    ]).option({ maxTimeMS: 5000 });
     if (!doctor) {
       return res.status(404).json({ success: false, message: "Doctor not found." });
     }
-
     return res.json({ success: true, data: doctor });
   } catch (error) {
     return next(error);
@@ -70,7 +156,12 @@ module.exports.create = async (req, res, next) => {
       city,
       languages,
       bio,
+      opdAvailable,
     } = req.body;
+
+    if (req.user.role === "clinic_admin" && opdAvailable !== undefined && typeof opdAvailable !== "boolean") {
+      return res.status(400).json({ success: false, message: "OPD availability must be a boolean." });
+    }
 
     if (!name || !email || !password || !specialty || !qualification) {
       return res.status(400).json({
@@ -118,6 +209,7 @@ module.exports.create = async (req, res, next) => {
       languages: doctorLanguages,
       language: doctorLanguages[0] || "Hindi",
       bio: bio || "",
+      ...(req.user.role === "clinic_admin" && opdAvailable !== undefined && { opdAvailable }),
       status: "active",
     });
 
@@ -163,6 +255,12 @@ module.exports.update = async (req, res, next) => {
     const filter = { _id: doctorId, role: "doctor" };
     if (req.user.role !== "doctor") {
       filter.organizationId = req.user.organizationId || null;
+      if (req.user.role === "clinic_admin" && req.body.opdAvailable !== undefined) {
+        if (typeof req.body.opdAvailable !== "boolean") {
+          return res.status(400).json({ success: false, message: "OPD availability must be a boolean." });
+        }
+        updateData.opdAvailable = req.body.opdAvailable;
+      }
       if (req.body.status !== undefined) {
         if (!["active", "inactive"].includes(req.body.status)) {
           return res.status(400).json({ success: false, message: "Invalid doctor status." });

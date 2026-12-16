@@ -105,6 +105,17 @@ test("workspace routes enforce roles, capabilities, and tenant filters through E
   t.mock.method(User, "findById", (userId) => query(matchUser({ _id: userId })));
   t.mock.method(User, "findOne", (filter) => query(matchUser(filter)));
   t.mock.method(User, "find", (filter) => query(users.filter((user) => matches(user, filter))));
+  // This suite checks HTTP integration with in-memory fixtures. The directory
+  // suite separately exercises the aggregation against local MongoDB.
+  t.mock.method(User, "aggregate", (pipeline) => ({
+    async option() {
+      const { _id, ...filter } = pipeline[0].$match;
+      const doctors = users.filter((user) => matches(user, filter) &&
+        (!_id || user._id === String(_id)) &&
+        (!user.organizationId || organizations.some((org) => org._id === user.organizationId && org.status === "active")));
+      return pipeline.at(-1).$facet ? [{ results: doctors, total: [{ value: doctors.length }] }] : doctors;
+    },
+  }));
   t.mock.method(User, "exists", (filter) => query(Boolean(matchUser(filter))));
   t.mock.method(User, "findOneAndUpdate", update(matchUser));
   t.mock.method(User, "countDocuments", (filter) => query(users.filter((user) => matches(user, filter)).length));

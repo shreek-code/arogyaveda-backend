@@ -1,6 +1,8 @@
+const mongoose = require("mongoose");
 const Appointment = require("../models/Appointment");
+const Organization = require("../models/Organization");
 const User = require("../models/User");
-const { canUseModule, loadOrganization } = require("../middleware/organizationAccess");
+const { canUseModule, loadOrganization, opdModules } = require("../middleware/organizationAccess");
 
 async function create(req, res, next) {
   try {
@@ -9,8 +11,13 @@ async function create(req, res, next) {
       return res.status(400).json({ success: false, message: "Doctor, date and time are required." });
     }
     const doctor = await User.findOne({ _id: doctorId, role: "doctor", status: "active" });
-    if (!doctor || (doctor.organizationId && !canUseModule(await loadOrganization(doctor), "appointments"))) {
+    const organization = doctor?.organizationId ? await loadOrganization(doctor, { lean: type === "opd" }) : null;
+    if (!doctor || (doctor.organizationId && !canUseModule(organization, "appointments"))) {
       return res.status(404).json({ success: false, message: "Doctor is not available for appointments." });
+    }
+    if (type === "opd" && (doctor.opdAvailable === false ||
+        (doctor.organizationId && !opdModules.every((module) => canUseModule(organization, module))))) {
+      return res.status(409).json({ success: false, message: "This doctor is not available for OPD appointments." });
     }
     const appointment = await Appointment.create({
       patient: req.user._id,
@@ -53,11 +60,36 @@ async function list(req, res, next) {
     const filter = await appointmentScope(req);
     if (!filter) return res.status(403).json({ success: false, message: "Appointment access is not available." });
     if (typeof req.query.status === "string" && req.query.status) filter.status = req.query.status;
+    const { type, id, page } = req.query;
+    if ((type !== undefined && !["online", "opd"].includes(type)) ||
+        (id !== undefined && !mongoose.isObjectIdOrHexString(id)) ||
+        (page !== undefined && (type !== "opd" || typeof page !== "string" || !/^[1-9]\d{0,3}$/.test(page)))) {
+      return res.status(400).json({ success: false, message: "Invalid appointment filters." });
+    }
+    if (type !== undefined) filter.type = type;
+    if (id !== undefined) filter._id = id;
     const query = Appointment.find(filter);
     const administrative = ["clinic_admin", "staff", "admin"].includes(req.user.role);
     if (administrative) query.select(operationFields);
-    const data = await query.populate("patient", administrative ? "name" : "name email phone avatar")
-      .populate("doctor", "name specialty consultationFee city avatar").sort({ date: 1 }).limit(200);
+    query.populate("patient", administrative ? "name" : "name email phone avatar")
+      .populate("doctor", "name specialty consultationFee city avatar" + (req.user.role === "patient" ? " clinicName" : ""))
+      .sort(page === undefined ? { date: 1 } : { date: -1, _id: -1 });
+    if (page !== undefined) {
+      const pageNumber = Number(page);
+      const limit = 50;
+      const [data, total] = await Promise.all([
+        query.skip((pageNumber - 1) * limit).limit(limit),
+        Appointment.countDocuments(filter),
+      ]);
+      return res.json({ success: true, count: data.length, data,
+        pagination: { page: pageNumber, pages: Math.ceil(total / limit), total } });
+    }
+    const data = await query.limit(id ? 1 : 200);
+    if (id && req.user.role === "patient" && data[0]?.type === "opd" && data[0].organizationId) {
+      const visit = data[0];
+      const clinic = await Organization.findById(visit.organizationId).select("name city").lean();
+      if (clinic) data[0] = { ...visit.toObject(), opdLocation: { name: clinic.name, city: clinic.city } };
+    }
     return res.json({ success: true, count: data.length, data });
   } catch (error) {
     return next(error);

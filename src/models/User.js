@@ -97,6 +97,13 @@ const userSchema = new mongoose.Schema(
       default: 0,
     },
 
+    opdAvailable: {
+      type: Boolean,
+      default: function () {
+        return this.role === "doctor" ? true : undefined;
+      },
+    },
+
     consultationFee: {
       type: Number,
       default: 500,
