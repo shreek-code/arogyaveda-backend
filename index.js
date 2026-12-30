@@ -29,7 +29,7 @@ app.use(cors({ origin: clientUrl,
 app.use(helmet({ crossOriginResourcePolicy: false }));
 app.use(express.json({ limit: "2mb" }));
 app.use(express.urlencoded({ extended: true }));
-app.use(morgan("dev"));
+app.use(morgan("dev", { skip: (req) => /^\/api\/v1\/prescriptions(?:[/?]|$)/.test(req.originalUrl) }));
 
 // Attach Socket.IO to every API request.
 app.use((req,
@@ -117,6 +117,7 @@ require("./src/routes/dashboardRoute"));
 app.use("/api/v1/platform", require("./src/routes/platformRoute"));
 app.use("/api/v1/organization", require("./src/routes/organizationRoute"));
 app.use("/api/v1/video", require("./src/routes/videoCallRoute"));
+app.use("/api/v1/prescriptions", require("./src/routes/prescriptionRoute"));
 
 // 404 and error handlers
 app.use((req,
@@ -129,6 +130,10 @@ app.use((error,
 req,
 res,
 next) => {
+  if (/^\/api\/v1\/prescriptions(?:\/|$)/.test(req.path)) {
+    const status = error.status >= 400 && error.status < 500 ? error.status : 500;
+    return res.status(status).json({ success: false, message: "Unable to complete the prescription request." });
+  }
   if (/^\/api\/v1\/(?:auth\/(?:changePassword|uploadProfileImage)|doctors\/(?:resetDoctorPassword|uploadDoctorProfileImage))\/?$/i.test(req.path)) {
     const status = error.status >= 400 && error.status < 500 ? error.status : 500;
     return res.status(status).json({ success: false, message: status === 413 ? "The selected image exceeds 2 MB."
